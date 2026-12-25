@@ -4,7 +4,7 @@ Read `SPEC.md` before doing anything. It is the source of truth. If this file an
 
 ## How to work here
 
-- **One build step per session** (SPEC §10). Don't start the next step. Don't add things from Non-goals (SPEC §1), even if they seem small or helpful.
+- **One build step per session** (SPEC §10). Don't start the next step. Don't add things from Non-goals (SPEC §1) or `FUTURE.md`, even if they seem small or helpful.
 - **Small diffs.** Prefer several focused commits over one large one. Each commit should pass `uv run pytest`.
 - **Tests first for core logic.** Every rule in SPEC §4 needs a test that would fail if the rule were broken.
 - **Ask, don't assume.** If the spec is ambiguous, write the question at the top of your summary and choose the most restrictive interpretation for now.
@@ -15,7 +15,7 @@ Read `SPEC.md` before doing anything. It is the source of truth. If this file an
 1. **No deleting tasks.** Never write `DELETE FROM tasks`, a delete function, or a delete endpoint. Use `status = 'dismissed'`.
 2. **All writes go through `app/core.py`.** No other module issues `INSERT`/`UPDATE` on `tasks` or `events`.
 3. **Every mutation logs exactly one event in the same transaction.**
-4. **Never set `due_date` from anything but `dateparser` resolution of `due_text`** in `America/New_York`. No defaults, no "probably meant."
+4. **Never set `due_date` from anything but resolution of `due_text` per SPEC Rule 5** in `America/New_York` (our weekday rules, else `dateparser`). No defaults, no "probably meant."
 5. **`raw_text` is write-once.**
 6. **Confirmation strings are built from the row re-read from the DB.**
 7. **Bind to `127.0.0.1` only.** Never `0.0.0.0`. Exposure happens through `tailscale serve`, outside the app.
@@ -29,7 +29,7 @@ Flag these in your summary whenever you touch them:
 - `app/core.py`, `app/migrations/*`: all writes and the schema
 - `app/api.py`, `app/board.py`: auth and anything that reads the token or cookie
 - Anything doing date or time math
-- `scripts/backup.py`, `scripts/import_reminders_inbox.py`
+- `scripts/backup.py`
 - `deploy/*.plist`
 
 ## Conventions

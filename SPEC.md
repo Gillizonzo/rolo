@@ -1,6 +1,6 @@
 # SPEC — Personal Task Clerk
 
-A self-hosted task system that runs on a Mac Mini M4 at home. I capture tasks by voice, chat, or a web board. An LLM files and retrieves tasks. It never decides what matters. The database is the only source of truth.
+A self-hosted task system that runs on a Mac Mini M4 at home. I capture tasks by voice, chat, or a web board. The database is the only source of truth. A future LLM layer may help file and retrieve tasks (see `FUTURE.md`), but it will never decide what matters.
 
 **Design rule:** code does the tracking, the LLM does the talking. Anything that can be computed (dates, counts, limits, staleness) is computed in code, not by the model.
 
@@ -10,14 +10,17 @@ A self-hosted task system that runs on a Mac Mini M4 at home. I capture tasks by
 
 ### Goals (MVP)
 - Capture tasks in under 10 seconds from my phone (voice), laptop, or the Mini.
-- See everything on one board: Today, This Week, Later, Suggested.
+- See everything on one board: Today, This Week, Later.
 - Never lose a capture, even when the Mini is unreachable.
-- Never let the model invent, complete, or delete anything I didn't ask for.
+- Never let anything but me create, complete, or remove a task.
 
 ### Non-goals (MVP), do not build
-- Email, iMessage, or WhatsApp ingestion (Phase 2+)
-- Morning or evening push notifications (Phase 2)
-- The LLM layer itself (Step 4; the MVP works with no model)
+Ideas for later live in `FUTURE.md`. Nothing there gets built until it is moved into this spec.
+- Suggested tasks (a review queue for tasks I didn't create myself)
+- The LLM layer itself (the MVP works with no model)
+- Automatic import from Apple Reminders
+- Email, iMessage, or WhatsApp ingestion
+- Morning or evening push notifications
 - Labels, priorities, comments, subtasks, multiple boards, recurring tasks
 - Multi-user support, public internet exposure, a mobile app (the board is a web page)
 
@@ -36,7 +39,6 @@ A self-hosted task system that runs on a Mac Mini M4 at home. I capture tasks by
 | Date parsing | `dateparser`, resolved in `America/New_York` |
 | Network | Bind `127.0.0.1` only. Expose to my devices with `tailscale serve` (gives HTTPS on the tailnet, which phones need for mic access). |
 | Process mgmt | launchd plists in `deploy/` |
-| Model (Step 4) | Ollama on localhost, model TBD by eval |
 
 ---
 
@@ -50,11 +52,11 @@ All timestamps are stored as UTC ISO-8601 strings. Due dates are local calendar 
 | `id` | INTEGER PK | |
 | `title` | TEXT NOT NULL | Cleaned-up text |
 | `raw_text` | TEXT NOT NULL | **Exactly what I said or typed. Never modified after insert.** |
-| `status` | TEXT NOT NULL | `suggested` \| `open` \| `done` \| `dismissed` |
-| `bucket` | TEXT | `today` \| `week` \| `later`. NULL when `status = suggested`. |
+| `status` | TEXT NOT NULL | `open` \| `done` \| `dismissed` |
+| `bucket` | TEXT NOT NULL | `today` \| `week` \| `later` |
 | `due_date` | TEXT | Local date or NULL. Only set from an explicit date phrase (see Rule 5). |
 | `due_text` | TEXT | The original phrase the date came from ("Friday"), or NULL |
-| `source` | TEXT NOT NULL | `voice` \| `chat` \| `board` \| `reminders_inbox` \| `email` \| `imessage` |
+| `source` | TEXT NOT NULL | `voice` \| `chat` \| `board` \| `email` \| `imessage` |
 | `source_ref` | TEXT | External ID (email message-id, etc.). NULL for manual sources. |
 | `rollover_count` | INTEGER NOT NULL DEFAULT 0 | Times it sat in Today overnight undone |
 | `created_at` | TEXT NOT NULL | UTC |
@@ -64,7 +66,6 @@ All timestamps are stored as UTC ISO-8601 strings. Due dates are local calendar 
 Constraints:
 - `UNIQUE(source, source_ref)` where `source_ref IS NOT NULL` (idempotent ingestion later).
 - CHECK constraints on every enum column.
-- CHECK: `(status = 'suggested') = (bucket IS NULL)`.
 
 ### `events` (append-only audit log)
 | Column | Type | Notes |
@@ -72,8 +73,8 @@ Constraints:
 | `id` | INTEGER PK | |
 | `task_id` | INTEGER NOT NULL | FK → tasks |
 | `ts` | TEXT NOT NULL | UTC |
-| `actor` | TEXT NOT NULL | `user` \| `model` \| `system` |
-| `action` | TEXT NOT NULL | `create` \| `update` \| `complete` \| `reopen` \| `approve` \| `dismiss` \| `rollover` \| `undo` |
+| `actor` | TEXT NOT NULL | `user` \| `model` \| `system`. `model` is reserved for the future LLM layer; in the MVP it may not write anything (Rule 4). |
+| `action` | TEXT NOT NULL | `create` \| `update` \| `complete` \| `reopen` \| `dismiss` \| `rollover` \| `undo` |
 | `before_json` | TEXT | Full row snapshot before; NULL on create |
 | `after_json` | TEXT NOT NULL | Full row snapshot after |
 | `undone_by` | INTEGER | FK → events.id of the undo event, if any |
@@ -89,9 +90,22 @@ A single-row table. Migrations are plain numbered `.sql` files in `app/migration
 
 1. **The database is the truth.** Every answer about tasks comes from a query made at that moment, never from memory or chat history.
 2. **No delete.** There is no delete function, endpoint, or SQL `DELETE` on `tasks` anywhere in the codebase. "Removing" a task means `dismissed`.
-3. **Today holds 3 tasks max.** `core` raises `TodayFull` (carrying the current 3 Today tasks) on any change that would make it 4. The caller must ask which task to bump.
-4. **Only the user creates open tasks or completes tasks.** `actor = model` may create tasks only as `status = suggested`. `actor = model` may never `complete`, `approve`, or `dismiss`. Only `actor = user` can do those. `actor = system` may only roll over tasks and create `suggested` tasks.
-5. **No invented dates.** Callers pass `due_text` (a phrase), never a date. `core` resolves it with `dateparser` relative to now in `America/New_York`. If `due_text` is absent, `due_date` stays NULL. If `due_text` can't be parsed, raise `UnparseableDate` and don't guess.
+3. **Today holds 10 tasks max.** `core` raises `TodayFull` (carrying the current 10 Today tasks) on any change that would make it 11. The caller must ask which task to bump. The limit is one named constant (`TODAY_LIMIT = 10`), not a magic number scattered through the code.
+4. **Only the user changes tasks.** Only `actor = user` may create, update, complete, reopen, dismiss, or undo. `actor = system` may only roll over tasks. `actor = model` may not perform any mutation; every attempt raises `NotAllowed`.
+5. **No invented dates.** Callers pass `due_text` (a phrase), never a date. `core` resolves it relative to now in `America/New_York`. If `due_text` is absent, `due_date` stays NULL. If `due_text` can't be parsed, raise `UnparseableDate` and don't guess.
+   - **Weekday phrases are resolved by our own code, not `dateparser`**, because `dateparser` gets them wrong (checked):
+     - **"Friday"** (any weekday name alone) = the next such day *after* today. Said on a Friday, it means a week from today.
+     - **"next Friday"** = that weekday in the *following* Sunday–Saturday week. Said on Sun Dec 27, 2026 → Fri Jan 8, 2027. Said on Wed Jan 6, 2027 → Fri Jan 15.
+   - **Everything else** ("tomorrow", "Jan 12", "in 3 days") goes to `dateparser` with `PREFER_DATES_FROM='future'`.
+   - Reference table (each row is a required test):
+
+     | Said on | "Friday" | "next Friday" |
+     |---|---|---|
+     | Sun Dec 27, 2026 | Fri Jan 1 | Fri Jan 8 |
+     | Wed Jan 6, 2027 | Fri Jan 8 | Fri Jan 15 |
+     | Fri Jan 8, 2027 | Fri Jan 15 | Fri Jan 15 |
+     | Sat Jan 9, 2027 | Fri Jan 15 | Fri Jan 15 |
+     | Sun Jan 10, 2027 | Fri Jan 15 | Fri Jan 22 |
 6. **Confirmations come from the database.** After any write, the response text is built from the row re-read from the DB, not from the input.
 7. **Raw text is permanent.** `raw_text` is set on insert and never updated.
 8. **Everything is undoable.** `undo(event_id)` restores `before_json` and writes an `undo` event. Undoing a `create` sets the task to `dismissed`, because nothing gets deleted.
@@ -100,21 +114,18 @@ A single-row table. Migrations are plain numbered `.sql` files in `app/migration
 
 ## 5. Core API (`app/core.py`, pure functions over a connection)
 
-The only module that writes to `tasks` or `events`. The API, the board, and the future LLM layer all go through it.
+The only module that writes to `tasks` or `events`. The API and the board both go through it.
 
 ```python
 add_task(conn, *, title, raw_text, source, actor, bucket=None, due_text=None, source_ref=None) -> Task
-    # actor=model|system → forced to status=suggested, bucket=None
-    # actor=user → status=open, bucket defaults to 'later'
+    # actor=user only → status=open, bucket defaults to 'later'
 
 list_tasks(conn, *, status=None, bucket=None, include_done=False) -> list[Task]
 
-update_task(conn, task_id, *, actor, title=None, bucket=None, due_text=None, clear_due=False) -> Task
-    # model may not move a task into 'today'; it can only suggest
+update_task(conn, task_id, *, actor, title=None, bucket=None, due_text=None, clear_due=False) -> Task  # user only
 
 complete_task(conn, task_id, *, actor) -> Task      # user only
 reopen_task(conn, task_id, *, actor) -> Task        # user only
-approve_suggestion(conn, task_id, *, actor, bucket='later') -> Task  # user only
 dismiss_task(conn, task_id, *, actor) -> Task       # user only
 
 undo(conn, event_id, *, actor) -> Task              # user only
@@ -143,7 +154,6 @@ Auth: every route requires `Authorization: Bearer <TOKEN>`, except the board, wh
 | PATCH | `/tasks/{id}` | Update title / bucket / due_text |
 | POST | `/tasks/{id}/complete` | |
 | POST | `/tasks/{id}/reopen` | |
-| POST | `/tasks/{id}/approve` | |
 | POST | `/tasks/{id}/dismiss` | |
 | GET | `/events` | History |
 | POST | `/events/{id}/undo` | |
@@ -156,12 +166,12 @@ Auth: every route requires `Authorization: Bearer <TOKEN>`, except the board, wh
 
 ## 7. Board (`app/templates/`, HTMX)
 
-- **Four columns:** Today (shows `n/3`), This Week, Later, Suggested.
+- **Three columns:** Today (shows `n/10`), This Week, Later.
 - **Card:** title; raw text in small grey type underneath, if it differs from the title; due date; source icon; a flag if `rollover_count >= 3`.
-- **Actions:** checkbox to complete, move-to dropdown or drag, inline edit of the title, approve and dismiss on Suggested cards.
+- **Actions:** checkbox to complete, move-to dropdown or drag, inline edit of the title, dismiss.
 - **"Done today" strip**, collapsed, with reopen.
 - **History drawer** with the last 50 events and an undo button on each.
-- Today-full error: show the 3 tasks inline and ask which to bump.
+- Today-full error: show the Today tasks inline and ask which to bump.
 - Works on phone width. Add a manifest so "Add to Home Screen" works.
 
 ---
@@ -173,7 +183,7 @@ Auth: every route requires `Authorization: Bearer <TOKEN>`, except the board, wh
 3. On success: Speak Text with `confirmation`.
 4. On failure or timeout (5s): add the text to Apple Reminders list **"Inbox"**, then say "Saved offline."
 
-`scripts/import_reminders_inbox.py` (Step 3b) pulls items from that list into tasks with `source = reminders_inbox`, then marks them complete in Reminders. It runs on a launchd timer.
+There is no automatic import from that list. I re-enter anything saved offline by hand. (Auto-import is in `FUTURE.md`.)
 
 ---
 
@@ -181,8 +191,8 @@ Auth: every route requires `Authorization: Bearer <TOKEN>`, except the board, wh
 
 - `scripts/backup.py`: uses `sqlite3`'s online `.backup()` to write `backups/tasks-YYYY-MM-DD.db`, keeps 30 days, and optionally copies to iCloud Drive. Runs nightly via launchd.
 - `scripts/rollover.py`: calls `nightly_rollover` at 3:00 AM local.
-- `deploy/*.plist`: the API server, backup, rollover, and reminders import.
-- `docs/setup-mac-mini.md`: Energy settings (no sleep, restart after power failure), `tailscale serve`, Full Disk Access notes (needed later for iMessage only).
+- `deploy/*.plist`: the API server, backup, and rollover.
+- `docs/setup-mac-mini.md`: Energy settings (no sleep, restart after power failure), `tailscale serve`.
 
 ---
 
@@ -191,7 +201,7 @@ Auth: every route requires `Authorization: Bearer <TOKEN>`, except the board, wh
 Each step is its own session/branch. Merge only when its tests pass and I've reviewed the flagged files.
 
 **Step 1: Core.** Schema, migrations, `core.py`, and errors.
-- Unit tests cover every rule in §4, including: model-created task is forced to suggested; model can't complete; 4th Today task raises; undo of create → dismissed; `raw_text` unchanged after update; every mutation writes exactly one event; "Friday" resolves correctly when today is Friday, Saturday, and Sunday (freeze time); `UnparseableDate` on gibberish.
+- Unit tests cover every rule in §4, including: `model` actor is rejected on every mutation; `system` actor can only roll over; the 11th Today task raises `TodayFull` and the 10th doesn't; undo of create → dismissed; `raw_text` unchanged after update; every mutation writes exactly one event; every row of the Rule 5 weekday table resolves as shown (freeze time); `UnparseableDate` on gibberish.
 - `grep -rn "DELETE" app/` finds nothing that touches `tasks`.
 
 **Step 2: API.** FastAPI routes, auth, `/capture`, export.
@@ -200,16 +210,11 @@ Each step is its own session/branch. Merge only when its tests pass and I've rev
 **Step 3: Board.** Templates plus the HTMX endpoints.
 - Manual checklist in `docs/board-checklist.md`; at least smoke tests that pages render.
 
-**Step 3b: Voice and offline fallback.** Shortcut doc and Reminders import script.
+**Step 3b: Voice and offline fallback.** Shortcut doc.
 
 **Step 3c: Ops.** Backup, rollover, launchd plists, setup doc.
 
-**→ Use it for 2 weeks. No new features.**
-
-**Step 4: Model layer.** `app/llm.py` turns free text into calls to the 4 core functions (`add_task`, `list_tasks`, `update_task`, `complete_task` *as suggestions*), with actor `model`.
-- The eval set `evals/phrases.yaml` is **written by me, not the agent**. The model is chosen by score on it.
-
-**Phase 2+:** morning push, email triage (read-only, tool-less extraction → suggested), iMessage "who I owe" via `imsg`.
+**→ Use it for 2 weeks. No new features.** Afterwards, pick the next work from `FUTURE.md`.
 
 ---
 
@@ -228,10 +233,9 @@ app/
   migrations/001_init.sql
   templates/
   static/
-scripts/  backup.py  rollover.py  import_reminders_inbox.py
+scripts/  backup.py  rollover.py
 deploy/   *.plist
 docs/     shortcut.md  setup-mac-mini.md  board-checklist.md
-evals/    phrases.yaml   # mine
 tests/
-SPEC.md  CLAUDE.md  README.md  pyproject.toml  .env.example
+SPEC.md  FUTURE.md  CLAUDE.md  README.md  pyproject.toml  .env.example
 ```
