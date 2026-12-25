@@ -1,0 +1,16 @@
+# Secrets and local data (CLAUDE.md hard rule 8)
+.env
+*.db
+*.db-wal
+*.db-shm
+backups/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# OS
+.DS_Store
