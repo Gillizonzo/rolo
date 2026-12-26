@@ -3,10 +3,18 @@ name = "rolo"
 version = "0.1.0"
 description = "Personal task clerk"
 requires-python = ">=3.12,<3.13"
-dependencies = ["dateparser>=1.2"]
+dependencies = [
+    "dateparser>=1.2",
+    "fastapi>=0.168.5",
+    "uvicorn>=0.58.0",
+]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=8",
+    "ruff>=0.6",
+]
 
 [tool.uv]
 package = false
